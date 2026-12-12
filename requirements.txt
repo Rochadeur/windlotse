@@ -1,2 +1,3 @@
 eccodes>=2.38
+numpy
 requests>=2.31

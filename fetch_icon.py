@@ -1,10 +1,9 @@
 """Lädt ICON-D2 / ICON-EU Punktvorhersagen von opendata.dwd.de und schreibt JSON pro Spot.
 
 Aufruf:  python fetch_icon.py [--model icon-d2|icon-eu|all] [--out web/data]
-Benötigt: pip install eccodes requests
+Benötigt: pip install eccodes numpy requests
 """
 import argparse
-import bz2
 import datetime as dt
 import json
 import math
@@ -13,30 +12,32 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import eccodes
+import numpy as np
 import requests
 
-BASE = "https://opendata.dwd.de/weather/nwp"
+# Seit Anfang Dezember 2026 liefert der DWD ICON nur noch in der neuen Ablage
+# /weather/nwp/v1/m/<modell>/p/<PARAM>/r/<Lauf>/s/PT<hhh>H00M.grib2
+# (unkomprimiert, ICON-Dreiecksgitter statt regulärem Lat/Lon-Gitter).
+BASE = "https://opendata.dwd.de/weather/nwp/v1/m"
 PARAMS = ["u_10m", "v_10m", "vmax_10m", "t_2m", "clct", "tot_prec"]
 MS_TO_KN = 1.943844
+
+
+def dwd_url(model, run, step, p):
+    return f"{BASE}/{model}/p/{p.upper()}/r/{run:%Y-%m-%dT%H:%M}/s/PT{step:03d}H00M.grib2"
+
 
 MODELS = {
     # D2: Läufe alle 3 h, 48 h Vorhersage, stündlich
     "icon-d2": {
         "runs": range(0, 24, 3),
         "steps": lambda run: range(0, 49),
-        "url": lambda run, step, p: (
-            f"{BASE}/icon-d2/grib/{run:%H}/{p}/"
-            f"icon-d2_germany_regular-lat-lon_single-level_{run:%Y%m%d%H}_{step:03d}_2d_{p}.grib2.bz2"),
-        "delay_h": 2,
     },
-    # EU: 00/06/12/18 bis 120 h (bis 78 h stündlich, danach 3-stündlich)
+    # EU: 00/06/12/18 bis 120 h stündlich (Zwischenläufe reichen nur 51 h, daher nicht genutzt).
+    # Bisherige Zeitachse beibehalten: bis 78 h stündlich, danach 3-stündlich.
     "icon-eu": {
         "runs": range(0, 24, 6),
         "steps": lambda run: list(range(0, 79)) + list(range(81, 121, 3)),
-        "url": lambda run, step, p: (
-            f"{BASE}/icon-eu/grib/{run:%H}/{p}/"
-            f"icon-eu_europe_regular-lat-lon_single-level_{run:%Y%m%d%H}_{step:03d}_{p.upper()}.grib2.bz2"),
-        "delay_h": 4,
     },
 }
 
@@ -44,7 +45,7 @@ session = requests.Session()
 
 
 def latest_run(model):
-    """Neuester Lauf, dessen letzte u_10m-Datei schon auf dem Server liegt."""
+    """Neuester Lauf, dessen letzte U_10M-Datei schon auf dem Server liegt."""
     cfg = MODELS[model]
     now = dt.datetime.now(dt.timezone.utc).replace(minute=0, second=0, microsecond=0)
     for back in range(0, 30):
@@ -52,43 +53,38 @@ def latest_run(model):
         if run.hour not in cfg["runs"]:
             continue
         last = list(cfg["steps"](run))[-1]
-        if session.head(cfg["url"](run, last, "u_10m"), timeout=20).status_code == 200:
+        if session.head(dwd_url(model, run, last, "u_10m"), timeout=20).status_code == 200:
             return run
     raise RuntimeError(f"Kein vollständiger Lauf für {model} gefunden")
 
 
-def grid_indices(msg, spots):
-    """Index des nächsten Gitterpunkts je Spot (reguläres Lat/Lon-Gitter)."""
-    la1 = eccodes.codes_get(msg, "latitudeOfFirstGridPointInDegrees")
-    lo1 = eccodes.codes_get(msg, "longitudeOfFirstGridPointInDegrees")
-    di = eccodes.codes_get(msg, "iDirectionIncrementInDegrees")
-    dj = eccodes.codes_get(msg, "jDirectionIncrementInDegrees")
-    ni = eccodes.codes_get(msg, "Ni")
-    nj = eccodes.codes_get(msg, "Nj")
-    sign = 1 if eccodes.codes_get(msg, "jScansPositively") else -1
-    if lo1 > 180:
-        lo1 -= 360
+def load_values(url):
+    r = session.get(url, timeout=120)
+    r.raise_for_status()
+    msg = eccodes.codes_new_from_message(r.content)
+    try:
+        return eccodes.codes_get_values(msg)
+    finally:
+        eccodes.codes_release(msg)
+
+
+def grid_indices(model, run, spots):
+    """Index der nächstgelegenen Gitterzelle je Spot (Koordinaten aus CLAT/CLON des Laufs)."""
+    lat = load_values(dwd_url(model, run, 0, "clat"))
+    lon = load_values(dwd_url(model, run, 0, "clon"))
     out = {}
     for s in spots:
-        i = round((s["lon"] - lo1) / di)
-        j = round(sign * (s["lat"] - la1) / dj)
-        if not (0 <= i < ni and 0 <= j < nj):
+        d2 = (lat - s["lat"]) ** 2 + ((lon - s["lon"]) * math.cos(math.radians(s["lat"]))) ** 2
+        k = int(np.argmin(d2))
+        if math.sqrt(d2[k]) * 111 > 10:
             raise ValueError(f"{s['name']} liegt außerhalb des Modellgebiets")
-        out[s["id"]] = j * ni + i
+        out[s["id"]] = k
     return out
 
 
-def fetch_field(url, spots, idx_cache):
-    r = session.get(url, timeout=60)
-    r.raise_for_status()
-    msg = eccodes.codes_new_from_message(bz2.decompress(r.content))
-    try:
-        if not idx_cache:
-            idx_cache.update(grid_indices(msg, spots))
-        vals = eccodes.codes_get_values(msg)
-        return {sid: float(vals[k]) for sid, k in idx_cache.items()}
-    finally:
-        eccodes.codes_release(msg)
+def fetch_field(url, idx):
+    vals = load_values(url)
+    return {sid: float(vals[k]) for sid, k in idx.items()}
 
 
 def run_model(model, spots, out_dir):
@@ -97,12 +93,10 @@ def run_model(model, spots, out_dir):
     steps = list(cfg["steps"](run))
     print(f"{model}: Lauf {run:%Y-%m-%d %HZ}, {len(steps)} Zeitschritte", file=sys.stderr)
 
-    idx_cache = {}
-    # Ersten Schritt seriell, damit der Gitterindex gesetzt ist
-    fetch_field(cfg["url"](run, 0, "u_10m"), spots, idx_cache)
+    idx = grid_indices(model, run, spots)
     jobs = [(p, st) for p in PARAMS for st in steps]
     with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(lambda job: fetch_field(cfg["url"](run, job[1], job[0]), spots, idx_cache), jobs))
+        results = list(ex.map(lambda job: fetch_field(dwd_url(model, run, job[1], job[0]), idx), jobs))
     data = {(p, st): v for (p, st), v in zip(jobs, results)}
 
     for s in spots:
